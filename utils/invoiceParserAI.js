@@ -1,8 +1,15 @@
 /**
- * AI-powered invoice parser. Sends the PDF to Anthropic's Claude with a tool
- * definition matching the same schema produced by the custom AFIP parser
+ * AI-powered invoice parser. Sends the PDF to Anthropic's Claude and asks for
+ * a JSON response constrained by structured outputs (`output_config.format`)
+ * to the same schema produced by the custom AFIP parser
  * (`utils/invoiceParser.js`), so the rest of the wizard (edit, match, save)
  * keeps working unchanged.
+ *
+ * Structured outputs replace the previous forced `tool_choice`, which newer
+ * models (Claude Sonnet 5.5, Opus 5.5) reject with a 400.
+ *
+ * Env vars: ANTHROPIC_API_KEY (required), ANTHROPIC_MODEL (optional),
+ * ANTHROPIC_EFFORT (optional: low | medium | high; default "low").
  *
  * The schema mirrors `parseInvoiceText`'s output:
  *   { comprobante, emisor, receptor, items[], totales, cae }
@@ -14,9 +21,12 @@
 
 const Anthropic = require("@anthropic-ai/sdk");
 
-const DEFAULT_MODEL = "claude-sonnet-4-6";
-const MAX_TOKENS = 8192;
-const TOOL_NAME = "submit_invoice";
+const DEFAULT_MODEL = "claude-sonnet-5-5";
+// Thinking tokens count toward max_tokens, so leave headroom for long invoices.
+const MAX_TOKENS = 16000;
+// Data extraction doesn't need deep reasoning; "low" keeps cost and latency down.
+const DEFAULT_EFFORT = "low";
+const VALID_EFFORTS = new Set(["low", "medium", "high"]);
 
 class InvoiceAIError extends Error {
   constructor(code, message) {
@@ -232,7 +242,25 @@ const invoiceToolSchema = {
   required: ["comprobante", "emisor", "receptor", "items", "totales", "cae"],
 };
 
-const SYSTEM_PROMPT = `Sos un asistente experto en facturas argentinas. Recibís el PDF de una factura (puede tener cualquier formato, no necesariamente AFIP/ARCA) y tu tarea es extraer los datos relevantes y devolverlos llamando a la herramienta submit_invoice.
+/**
+ * Structured outputs require `additionalProperties: false` on every object.
+ * Returns a deep copy of the schema with it added, so the schema above stays
+ * readable.
+ */
+function withClosedObjects(schema) {
+  if (Array.isArray(schema)) return schema.map(withClosedObjects);
+  if (!schema || typeof schema !== "object") return schema;
+  const out = {};
+  for (const [key, value] of Object.entries(schema)) {
+    out[key] = withClosedObjects(value);
+  }
+  if (out.type === "object") out.additionalProperties = false;
+  return out;
+}
+
+const invoiceOutputSchema = withClosedObjects(invoiceToolSchema);
+
+const SYSTEM_PROMPT = `Sos un asistente experto en facturas argentinas. Recibís el PDF de una factura (puede tener cualquier formato, no necesariamente AFIP/ARCA) y tu tarea es extraer los datos relevantes y devolverlos como un objeto JSON con la estructura indicada.
 
 Reglas de extracción:
 - Formato de fechas: siempre dd/mm/yyyy.
@@ -242,9 +270,7 @@ Reglas de extracción:
 - Si un dato no aparece o no podés extraerlo con confianza, devolvé string vacío "". Nunca inventes valores.
 - En los ítems, separá correctamente la cantidad del nombre del producto. Si la unidad de medida no es clara, usá "unidades".
 - El array items debe contener una entrada por cada línea de producto/servicio facturado.
-- Devolvé los totales tal cual figuran en la factura, sin recalcular.
-
-Importante: respondé EXCLUSIVAMENTE invocando la herramienta submit_invoice con el objeto extraído. No incluyas texto adicional.`;
+- Devolvé los totales tal cual figuran en la factura, sin recalcular.`;
 
 let _client = null;
 function getClient(apiKey) {
@@ -256,7 +282,8 @@ function getClient(apiKey) {
  * Parse an invoice PDF using Claude.
  * @param {Buffer} pdfBuffer Raw PDF bytes (from `multer` memory storage).
  * @returns {Promise<object>} Same schema as `parseInvoiceText`.
- * @throws {InvoiceAIError} With codes: MISSING_API_KEY, AI_REQUEST_FAILED, AI_NO_TOOL_USE.
+ * @throws {InvoiceAIError} With codes: MISSING_API_KEY, AI_REQUEST_FAILED,
+ *   AI_REFUSAL, AI_TRUNCATED, AI_INVALID_OUTPUT.
  */
 async function parseInvoiceWithAI(pdfBuffer) {
   const apiKey = process.env.ANTHROPIC_API_KEY;
@@ -276,6 +303,8 @@ async function parseInvoiceWithAI(pdfBuffer) {
 
   const client = getClient(apiKey);
   const model = process.env.ANTHROPIC_MODEL || DEFAULT_MODEL;
+  const envEffort = (process.env.ANTHROPIC_EFFORT || "").trim().toLowerCase();
+  const effort = VALID_EFFORTS.has(envEffort) ? envEffort : DEFAULT_EFFORT;
   const base64Pdf = pdfBuffer.toString("base64");
 
   let response;
@@ -284,15 +313,10 @@ async function parseInvoiceWithAI(pdfBuffer) {
       model,
       max_tokens: MAX_TOKENS,
       system: SYSTEM_PROMPT,
-      tools: [
-        {
-          name: TOOL_NAME,
-          description:
-            "Devuelve los datos estructurados extraídos de la factura.",
-          input_schema: invoiceToolSchema,
-        },
-      ],
-      tool_choice: { type: "tool", name: TOOL_NAME },
+      output_config: {
+        effort,
+        format: { type: "json_schema", schema: invoiceOutputSchema },
+      },
       messages: [
         {
           role: "user",
@@ -307,7 +331,7 @@ async function parseInvoiceWithAI(pdfBuffer) {
             },
             {
               type: "text",
-              text: "Extrae los datos de esta factura llamando a la herramienta submit_invoice.",
+              text: "Extraé los datos de esta factura.",
             },
           ],
         },
@@ -320,18 +344,37 @@ async function parseInvoiceWithAI(pdfBuffer) {
     );
   }
 
-  const toolUseBlock = (response?.content || []).find(
-    (block) => block?.type === "tool_use" && block?.name === TOOL_NAME
-  );
-
-  if (!toolUseBlock || !toolUseBlock.input) {
+  if (response?.stop_reason === "refusal") {
+    const category = response?.stop_details?.category || "sin categoría";
     throw new InvoiceAIError(
-      "AI_NO_TOOL_USE",
-      "La IA no devolvió la estructura esperada"
+      "AI_REFUSAL",
+      `La IA rechazó procesar el documento (${category})`
     );
   }
 
-  return normalizeInvoicePayload(toolUseBlock.input);
+  if (response?.stop_reason === "max_tokens") {
+    throw new InvoiceAIError(
+      "AI_TRUNCATED",
+      "La respuesta de la IA se cortó por exceder max_tokens"
+    );
+  }
+
+  const jsonText = (response?.content || [])
+    .filter((block) => block?.type === "text")
+    .map((block) => block.text)
+    .join("");
+
+  let parsed;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch (err) {
+    throw new InvoiceAIError(
+      "AI_INVALID_OUTPUT",
+      `La IA no devolvió un JSON válido: ${err?.message || err}`
+    );
+  }
+
+  return normalizeInvoicePayload(parsed);
 }
 
 /**
