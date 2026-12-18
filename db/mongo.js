@@ -34,6 +34,8 @@ const usuarios = mongoose.model('users', {
   pass: String,
   nombre: String,
   email: String,
+  // Lista de precios de MrComanda que ve el usuario (1, 2 o 3).
+  tipoPrecio: { type: Number, enum: [1, 2, 3], default: 1 },
 });
 
 module.exports = { mongoose, usuarios, mongoDisabled };

@@ -1,7 +1,12 @@
 const db = require("../db/db");
 const mongo = require("../db/mongo");
+const { precioColumn } = require("../utils/tipoPrecio");
+
+const roundMoney = (n) => Math.round(n * 100) / 100;
 
 // Validates the request body before opening a DB transaction.
+// Prices sent by the client are only checked for shape: the saved prices come
+// from ARTICULO using the user's price list (see postPedido).
 function parseCreatePedidoBody(body) {
   const productos = body?.productos;
   if (!Array.isArray(productos) || productos.length === 0) {
@@ -61,12 +66,13 @@ const postPedido = async (req, res) => {
   if (parsed.error) {
     return res.status(400).json(parsed.error);
   }
-  const { idCliente, precioTotal, fecha, productIds, lineItems } = parsed.data;
+  const { idCliente, fecha, productIds, lineItems } = parsed.data;
+  const columnaPrecio = precioColumn(req.decoded?.tipoPrecio);
 
   const t = await db.sequelize.transaction();
   try {
     const enabledProducts = await db.sequelize.query(
-      `SELECT CODIGO
+      `SELECT CODIGO, ${columnaPrecio} AS PRECIO
       FROM MRCCENTRAL.DBO.ARTICULO
       WHERE CODIGO IN (:productIds)
       AND SEVENDE=1
@@ -87,6 +93,33 @@ const postPedido = async (req, res) => {
         .json("Hay productos no habilitados para agregar al pedido");
     }
 
+    // Use the price of the user's list, not the one sent by the client, so the
+    // saved order always matches what the cart showed for that user.
+    const precioPorCodigo = new Map(
+      enabledProducts.map((row) => [
+        parseInt(row.CODIGO, 10),
+        // NULL means no price in this list (Number(null) would be 0).
+        row.PRECIO == null ? NaN : Number(row.PRECIO),
+      ])
+    );
+    const lineasConPrecio = lineItems.map((line) => ({
+      ...line,
+      preciounit: precioPorCodigo.get(line.idProducto),
+    }));
+    // A price of 0 means it isn't loaded in MrComanda for this list: the cart
+    // hides those products, so reject them here too instead of saving them free.
+    const sinPrecio = (line) =>
+      !Number.isFinite(line.preciounit) || line.preciounit <= 0;
+    if (lineasConPrecio.some(sinPrecio)) {
+      await t.rollback();
+      return res
+        .status(400)
+        .json("Hay productos sin precio cargado para tu tipo de precio");
+    }
+    const precioTotal = roundMoney(
+      lineasConPrecio.reduce((acc, line) => acc + line.preciounit * line.cantidad, 0)
+    );
+
     const idPedidoFromSQL = await db.sequelize.query(
       `SELECT top 1 idPedido FROM MRCCENTRAL.DBO.car_pedidos order by idPedido DESC ;`,
       {
@@ -106,7 +139,7 @@ const postPedido = async (req, res) => {
       }
     );
 
-    for (const line of lineItems) {
+    for (const line of lineasConPrecio) {
       const { idProducto, preciounit, cantidad, descripcion } = line;
       await db.sequelize.query(
         `INSERT INTO MRCCENTRAL.DBO.car_productos (idPedido, idProducto, descripcion, preciounit, cantidad)
