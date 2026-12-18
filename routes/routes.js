@@ -47,7 +47,7 @@ router.get(
   '/productos/admin',
   middlewares.checkJWT,
   middlewares.checkIfAdmin1Or3JWT,
-  controllers.getProductos
+  controllers.getProductosAdmin
 );
 
 /**

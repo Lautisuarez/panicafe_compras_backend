@@ -1,16 +1,28 @@
 const db = require("../db/db");
 const { bitToBoolean } = require("./sqlHelpers");
+const { precioColumn } = require("../utils/tipoPrecio");
 
 const PEDIDO_ENABLE_COLUMN = "PERMITE_PEDIDO_COMPRAS";
 
-const getProductos = async (req, res) => {
+/**
+ * Product list priced with the logged-in user's tipo de precio (1, 2 or 3);
+ * tokens issued before tipoPrecio existed fall back to list 1.
+ * With `ocultarSinPrecio`, products whose price in that list is 0 (not loaded
+ * in MrComanda) are left out, so they can't be ordered for free.
+ */
+const buildGetProductos = ({ ocultarSinPrecio }) => async (req, res) => {
   try {
+    const columnaPrecio = precioColumn(req.decoded?.tipoPrecio);
+    const filtroPrecio = ocultarSinPrecio
+      ? `AND a.${columnaPrecio} > 0`
+      : "";
     const rows = await db.sequelize.query(
-      `SELECT a.CODIGO, a.DESCRIP, a.PRECIO, r.r_descrip,
+      `SELECT a.CODIGO, a.DESCRIP, a.${columnaPrecio} AS PRECIO, r.r_descrip,
         CAST(a.${PEDIDO_ENABLE_COLUMN} AS INT) AS permitePedidoCompras
       FROM MRCCENTRAL.DBO.ARTICULO a
       JOIN MRCCENTRAL.DBO.RUBRO r ON a.rubro = r.r_codigo
       WHERE a.SEVENDE=1 AND a.INVISIBL=0 AND a.WEB=1
+        ${filtroPrecio}
       ORDER BY a.DESCRIP`,
       {
         type: db.sequelize.QueryTypes.SELECT,
@@ -36,6 +48,13 @@ const getProductos = async (req, res) => {
     res.status(500).json("Error al obtener los productos. Detalle: " + e);
   }
 };
+
+// Cart: only products with a price in the user's list.
+const getProductos = buildGetProductos({ ocultarSinPrecio: true });
+
+// Admin catalog (enable/disable products for orders): every product, even
+// without a price, so it can still be managed.
+const getProductosAdmin = buildGetProductos({ ocultarSinPrecio: false });
 
 const getRubros = async (req, res) => {
   try {
@@ -149,6 +168,7 @@ const searchProductos = async (req, res) => {
 
 module.exports = {
   getProductos,
+  getProductosAdmin,
   getRubros,
   patchArticuloPedidoHabilitado,
   searchProductos,
